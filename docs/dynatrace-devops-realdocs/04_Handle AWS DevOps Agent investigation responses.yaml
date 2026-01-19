@@ -1,0 +1,255 @@
+metadata:
+  version: "1"
+  dependencies:
+    apps:
+      - id: dynatrace.automations
+        version: ^1.2450.0
+  inputs: []
+workflow:
+  title: 04_Handle AWS DevOps Agent investigation responses
+  tasks:
+    attach_investigation:
+      name: attach_investigation
+      description: Attach investigation to Dynatrace Problem
+      action: dynatrace.automations:run-javascript
+      input:
+        script: >
+          import {
+            eventsClient,
+            problemsClient,
+            EventIngestEventType,
+          } from "@dynatrace-sdk/client-classic-environment-v2";
+
+          import { execution } from "@dynatrace-sdk/automation-utils";
+
+          import { documentsClient } from "@dynatrace-sdk/client-document";
+
+
+          function type2typeStr(type) {
+            if (type == "cause") {
+              return "Cause";
+            } else if (type == "root_cause") {
+              return "Root Cause";
+            } else if (type == "hypothesis") {
+              return "Hypothesis";
+            } else {
+              return "";
+            }
+          }
+
+
+          function trimIfTooLong(val) {
+            if (val.length > 4000) {
+              return val.substring(0, 4000) + "... trimmed please use AWS DevOps App"
+            }
+            return val
+          }
+
+
+          function createTSGNodebookId(problemId, taskId) {
+            return `problem-TSG-${problemId}-${taskId.substring(0, 10)}`.substring(0, 100).replaceAll("_", "-");
+          }
+
+
+          function observations2Str(obs) {
+            if (obs && obs.length > 0) {
+              return obs.reduce(
+                (acc, cur) => (acc += `\n- **${cur.title}:** ${cur.analysis}`),
+                "##### Observations:"
+              );
+            }
+            return "";
+          }
+
+
+          function generateGUID() {
+            return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+              const r = (Math.random() * 16) | 0,
+                v = c === "x" ? r : (r & 0x3) | 0x8;
+              return v.toString(16);
+            });
+          }
+
+
+          export default async function ({ executionId }) {
+            const ex = await execution(executionId);
+            const eventPayload = ex.params?.event;
+
+            const nowInUTC = Date.now();
+            const { journalRecord, task, problemEventId } = eventPayload;
+            const journalRecordAsObj = JSON.parse(journalRecord);
+            const taskAsObj = JSON.parse(task);
+            const recordType = journalRecordAsObj.record_type;
+            const contentObj = JSON.parse(journalRecordAsObj.content);
+
+            console.log(
+              `Received AWS DevOps Agent investigation results for Dynatrace Problem ${problemEventId}`
+            );
+            const { symptoms, findings, investigation_gaps } = contentObj;
+
+            if (recordType == "investigation_summary") {
+              let description = "";
+              let symptomsText;
+              let findingsText;
+              let investigationGapsText;
+
+              if (symptoms && symptoms.length > 0) {
+                symptomsText = symptoms.reduce(
+                  (acc, cur) => (acc += `#### ${cur.title}\n${cur.description}\n`),
+                  ""
+                );
+              }
+
+              if (findings && findings.length > 0) {
+                findingsText = findings.reduce(
+                  (acc, cur) =>
+                    (acc += `#### ${cur.title} (${type2typeStr(cur.type)})\n${cur.description}\n${observations2Str(cur.observations)}\n`),
+                  ""
+                );
+              }
+
+              if (investigation_gaps && investigation_gaps.length > 0) {
+                investigationGapsText =
+                  "\n" +
+                  investigation_gaps.reduce(
+                    (acc, cur) => (acc += `#### ${cur.title}\n${cur.description}\n`),
+                    ""
+                  );
+              }
+
+              const agentSpace =
+                taskAsObj.agent_space_arn.match(/agentspace\/([\w-]+)/)?.[1];
+
+              if (ex?.input?.createTSGNotebooks) {
+                try {
+                  const notebookContent = {
+                    defaultTimeframe: { from: "now()-2h", to: "now()" },
+                    defaultSegments: [],
+                    sections: [
+                      {
+                        id: "19ebed94-69a9-4a6e-b392-7bb7b0deb330",
+                        type: "markdown",
+                        markdown: `# AWS DevOps Agent investigation response\n (Dynatrace Problem ${problemEventId}/ AWS DevOps Agent Task id ${taskAsObj?.task_id})`,
+                      },
+                      {
+                        id: "19ebed94-69a9-4a6e-b392-7bb7b0deb331",
+                        type: "markdown",
+                        markdown: "## Symptoms\n" + (symptomsText ? symptomsText : "`-`"),
+                      },
+                      {
+                        id: "19ebed94-69a9-4a6e-b392-7bb7b0deb332",
+                        type: "markdown",
+                        markdown: "## Findings\n" + (findingsText ? findingsText : "`-`"),
+                      },
+                      {
+                        id: "19ebed94-69a9-4a6e-b392-7bb7b0deb333",
+                        type: "markdown",
+                        markdown:
+                          "## Observation Gaps\n" +
+                          (investigationGapsText ? investigationGapsText : "`-`"),
+                      },
+                    ],
+                  };
+
+                  const generatedNotebook = await documentsClient.createDocument({
+                    body: {
+                      name: `[AI] AWS DevOps Agent results (${problemEventId}/ ${taskAsObj?.task_id})`,
+                      type: 'notebook',
+                      description:
+                        `A notebook containing the results from AWS DevOps Agent for Problem ${problemEventId}`,
+                      id: createTSGNodebookId(problemEventId, taskAsObj.task_id),
+                      content: new Blob([JSON.stringify(notebookContent)], {
+                        type: 'application/json',
+                      }),
+                    },
+                  });
+
+                  const updated = await documentsClient.updateDocument({
+                    id: generatedNotebook.id,
+                    optimisticLockingVersion: generatedNotebook.version,
+                    body: {
+                      isPrivate: false,
+                    },
+                  });
+                  console.log(`created TSG notebook ${generatedNotebook.id}`)
+                } catch (e) {
+                  console.log(`Warning, cannot create or attach TSG notebook ${e}`);
+                }
+              }
+
+              try {
+                const ret = await eventsClient.createEvent({
+                  body: {
+                    eventType: "CUSTOM_ANNOTATION",
+                    title: "AWS DevOps Agent investigation result - " + taskAsObj.title,
+                    startTime: nowInUTC,
+                    endTime: nowInUTC,
+                    properties: {
+                      "dt.event.description": `AWS DevOps Agent provided input\nSource: [Link to investigation](https://app.aidevops.aws.com/${agentSpace}/investigation/${taskAsObj.task_id})`,
+                      "aws_devopsagent.response_type": "investigation_summary",
+                      "aws_devopsagent.agent_space_arn": taskAsObj?.agent_space_arn,
+                      "aws_devopsagent.task_id": taskAsObj?.task_id,
+                      "aws_devopsagent.version": taskAsObj?.version,
+                      symptoms: trimIfTooLong(symptomsText ? symptomsText : '`-`'),
+                      findings: trimIfTooLong(findingsText ? findingsText : '`-`'),
+                      investigationGaps: trimIfTooLong(investigationGapsText
+                        ? investigationGapsText
+                        : '`-`'),
+                      "problem.id": problemEventId,
+                      author: "aws_devopsagent",
+                    },
+                  },
+                })
+                
+                console.log(
+                  `Successfully added AWS DevOps Agent investigation results to Dynatrace Problem ${problemEventId}`
+                );
+                
+                return {
+                  success: true,
+                  description: `Appended Custom Annotation to problem ${problemEventId}:\n${JSON.stringify(
+                    description
+                  )}`,
+                  createTSGNotebooks: ex?.input?.createTSGNotebooks || false,
+                };
+              } catch (e) {
+                console.log(e);
+              }
+            }
+
+            return {
+              success: false,
+              description: `Did not understand input\n${JSON.stringify(eventPayload)}`,
+            };
+          }
+      position:
+        x: 0
+        y: 1
+      predecessors: []
+  description: version=v9,cid=df736d2a321582d407d0835bed45828b15c21893
+  trigger:
+    eventTrigger:
+      filterQuery: not isNull(problemEventId) and eventType ==
+        "JOURNAL_RECORD_CREATED" and matchesPhrase(journalRecord,
+        "\"record_type\":\"investigation_summary\"")
+      isActive: true
+      uniqueExpression: null
+      triggerConfiguration:
+        type: event
+        value:
+          query: not isNull(problemEventId) and eventType == "JOURNAL_RECORD_CREATED" and
+            matchesPhrase(journalRecord,
+            "\"record_type\":\"investigation_summary\"")
+          eventType: events
+  schemaVersion: 3
+  result: null
+  input:
+    createTSGNotebooks: false
+  hourlyExecutionLimit: 1000
+  guide: "This workflow processes AWS DevOps Agent results sent to the Dynatrace
+    generic events ingest endpoint. AWS DevOps Agent results (type:
+    `investigation_summary`) will appear in Dynatrace within 5–15 minutes, but
+    be aware that investigations may also take longer. Use the dashboard
+    `07_Display AWS DevOps Agent investigation results` to see the investigation
+    results."
+  type: STANDARD

@@ -111,15 +111,33 @@ def submit_workflow(prompt: str, pipeline: str, span: trace.Span):
 
 ####################################
 @app.get("/api/v1/thumbsUp")
-@otel_tracer.start_as_current_span("/api/v1/thumbsUp")
 def thumbs_up(prompt: str):
-    logger.info(f"Positive user feedback for search term: {prompt}")
+    with otel_tracer.start_as_current_span(
+        "/api/v1/thumbsUp", kind=trace.SpanKind.SERVER
+    ) as span:
+        # Set span attributes for business event
+        span.set_attribute("event.type", "biz_event")
+        span.set_attribute("event.provider", "travel-advisor")
+        span.set_attribute("feedback.type", "positive")
+        span.set_attribute("feedback.prompt", prompt)
+        span.set_attribute("dt.event.is_rootcause_relevant", True)
+        logger.info(f"Positive user feedback for search term: {prompt}")
+        return {"status": "success", "feedback": "positive"}
 
 
 @app.get("/api/v1/thumbsDown")
-@otel_tracer.start_as_current_span("/api/v1/thumbsDown")
 def thumbs_down(prompt: str):
-    logger.info(f"Negative user feedback for search term: {prompt}")
+    with otel_tracer.start_as_current_span(
+        "/api/v1/thumbsDown", kind=trace.SpanKind.SERVER
+    ) as span:
+        # Set span attributes for business event
+        span.set_attribute("event.type", "biz_event")
+        span.set_attribute("event.provider", "travel-advisor")
+        span.set_attribute("feedback.type", "negative")
+        span.set_attribute("feedback.prompt", prompt)
+        span.set_attribute("dt.event.is_rootcause_relevant", True)
+        logger.info(f"Negative user feedback for search term: {prompt}")
+        return {"status": "success", "feedback": "negative"}
 
 
 if __name__ == "__main__":

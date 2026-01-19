@@ -1,0 +1,233 @@
+metadata:
+  version: "1"
+  dependencies:
+    apps:
+      - id: dynatrace.automations
+        version: ^1.2450.0
+      - id: dynatrace.biz.explore
+        version: ^1.29.0
+  inputs: []
+workflow:
+  title: 05_Handle AWS DevOps Agent investigation completed responses
+  tasks:
+    report_processed:
+      name: report_processed
+      description: Tag Dynatrace Problem as mitigationRequested
+      action: dynatrace.biz.explore:ingestbizevent
+      input:
+        from: JSON
+        json: |-
+          {
+            "problemId":"{{ event()["problemEventId"] }}"
+          }
+        eventType: mitigationRequested
+        eventCategory: awsDevOpsAgent
+        eventProvider: dynatrace
+      position:
+        x: 1
+        y: 3
+      predecessors:
+        - start_mitigation
+      conditions:
+        else: SKIP
+        custom: '{{ input()["problemEventId"] == "" }}'
+        states:
+          start_mitigation: OK
+    start_mitigation:
+      name: start_mitigation
+      description: Request mitigation
+      action: dynatrace.automations:run-javascript
+      input:
+        script: >
+          import { execution } from "@dynatrace-sdk/automation-utils";
+
+          import crypto from "crypto";
+
+          import { credentialVaultClient } from
+          "@dynatrace-sdk/client-classic-environment-v2";
+
+          import { getEnvironmentId } from "@dynatrace-sdk/app-environment";
+
+          import { queryExecutionClient } from "@dynatrace-sdk/client-query";
+
+
+          const DEBUG = true;
+
+
+          const generateHMACSignature = (payload, secret) => {
+            const hmac = crypto.createHmac("sha256", secret);
+            hmac.update(payload, "utf8");
+            return hmac.digest("base64");
+          };
+
+
+          export default async function ({ executionId }) {
+            const ex = await execution(executionId);
+
+            if (
+              ex.input.credentialVaultId === undefined ||
+              ex.input.credentialVaultId.trim() === ""
+            ) {
+              throw Error(
+                "input credentialVaultId is not set. Set the variable to the id of the Dynatrace Credentials vault object you want to use, e.g., CREDENTIALS_VAULT-C7C90126135BA4AC"
+              );
+            }
+
+            if (
+              ex.input.awsDevOpsAgentEndpoint === undefined ||
+              ex.input.awsDevOpsAgentEndpoint.trim() === ""
+            ) {
+              throw Error(
+                "input awsDevOpsAgentEndpoint is not set. Set the variable to the AgentSpace webhook url you received from AWS, e.g., https://event-ai.us-east-1.api.aws/webhook/dynatrace/700a959c-c124-43c8-963a-0140caca163e"
+              );
+            }
+
+            try {
+              new URL(ex.input.awsDevOpsAgentEndpoint);
+            } catch (e) {
+              throw Error(
+                `input awsDevOpsAgentEndpoint value (${ex.input.awsDevOpsAgentEndpoint}) is no valid URL ${e}`
+              );
+            }
+
+            let credential;
+            try {
+              credential = await credentialVaultClient.getCredentialsDetails({
+                id: ex.input.credentialVaultId,
+              });
+            } catch (e) {
+              throw Error(
+                `Unable to retrieve credential ${ex.input.credentialVaultId} from credentialVault: ${e}`
+              );
+            }
+
+            if (credential?.token == null) {
+              throw Error(
+                `Token is null. Ensure the credential ${ex.input.credentialVaultId} is properly configured`
+              );
+            }
+
+            let taskId = ex.input['taskId']
+            let taskVersion = ex.input['taskVersion']
+            let problemId = ex.input['problemEventId']
+
+            if(taskId !== "" || taskVersion !== "" || problemId != "") {
+              if(taskId != "" && taskVersion != "" && problemId != "") {
+              } else {
+                throw new Error(`Please ensure to set taskId, taskVersion and problemId`)
+              }
+            } else {
+              const eventPayload = ex.params?.event;
+              const task = JSON.parse(eventPayload?.task);
+              if (task == null) {
+                throw Error(`task is null`);
+              }
+
+              taskId = task.task_id
+              taskVersion = task.version
+              problemId = eventPayload["problemEventId"]
+            }
+
+            const payload = JSON.stringify({
+              "event.type": "mitigation_request",
+              task_id: taskId,
+              task_version: taskVersion,
+            });
+
+            if (DEBUG) {
+              console.log(`Invoking AgentSpace\n${payload}`);
+            }
+
+            const timestamp = new Date().toISOString();
+            const signature = generateHMACSignature(`${timestamp}:${payload}`, credential.token);
+            const response = await fetch(ex.input.awsDevOpsAgentEndpoint, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-amzn-event-signature": signature,
+                "x-amzn-event-timestamp": timestamp
+              },
+              body: payload,
+            });
+
+            if (!response.ok) {
+              const error = `Webhook failed: ${response.status} ${response.statusText}`;
+              throw Error(`Invoking AWS DevOps Agent API failed, ${error}`);
+            }
+
+            console.log(
+              `Successfully trigger AWS DevOps Agent mitigation for Dynatrace Problem ${problemId}`
+            );
+            return {
+              success: true,
+              awsdevopsagent: {
+                body: JSON.stringify(response.body),
+                status: response.status,
+                statusText: response.statusText,
+                problemId
+              },
+              status: response.status,
+            };
+          }
+      position:
+        x: 1
+        y: 2
+      predecessors:
+        - already_requested_mitigation
+      conditions:
+        custom: '{{ (result("already_requested_mitigation").get("records", []) | length)
+          == 0 }}'
+        states:
+          already_requested_mitigation: OK
+    already_requested_mitigation:
+      name: already_requested_mitigation
+      description: Make use of Dynatrace Grail data in your workflow.
+      action: dynatrace.automations:execute-dql-query
+      input:
+        query: |
+          fetch bizevents, from: now()-24h
+          | filter event.category == "awsDevOpsAgent"
+          | filter event.type == "mitigationRequested"
+          | filter problemId == "{{ event()["problemEventId"]}}"
+      position:
+        x: 1
+        y: 1
+      predecessors: []
+      conditions:
+        else: SKIP
+        custom: '{{ input()["problemEventId"] == "" }}'
+        states: {}
+  description: version=v9,cid=df736d2a321582d407d0835bed45828b15c21893
+  trigger:
+    eventTrigger:
+      filterQuery: >-
+        not isNull(problemEventId) and eventType == "TASK_UPDATED" and
+                matchesPhrase(task, "\"status\":\"COMPLETED\"") and matchesPhrase(task,
+                "\"metadata\":null")
+      isActive: true
+      uniqueExpression: null
+      triggerConfiguration:
+        type: event
+        value:
+          query: >-
+            not isNull(problemEventId) and eventType == "TASK_UPDATED" and
+                    matchesPhrase(task, "\"status\":\"COMPLETED\"") and matchesPhrase(task,
+                    "\"metadata\":null")
+          eventType: events
+  schemaVersion: 3
+  result: null
+  input:
+    taskId: ""
+    taskVersion: ""
+    problemEventId: ""
+    credentialVaultId: credentialVaultId_REPLACE_ME
+    awsDevOpsAgentEndpoint: awsDevOpsAgentEndpoint_REPLACE_ME
+  hourlyExecutionLimit: 1000
+  guide: >-
+    This workflow runs whenever an AWS DevOps Agent investigation concludes. It
+    will trigger the mitigation action process in AWS DevOps Agent.
+
+
+    Please check the guide in workflow `03_Check eligibility and invoke AWS
+    DevOps Agent` for all relevant details.
+  type: STANDARD

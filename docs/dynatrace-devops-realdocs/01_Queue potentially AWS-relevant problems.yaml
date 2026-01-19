@@ -1,0 +1,58 @@
+metadata:
+  version: "1"
+  dependencies:
+    apps:
+      - id: dynatrace.biz.explore
+        version: ^1.29.0
+  inputs: []
+workflow:
+  title: 01_Queue potentially AWS-relevant problems
+  tasks:
+    queue_for_analysis:
+      name: queue_for_analysis
+      description: Queue Dynatrace Problem for further analysis
+      action: dynatrace.biz.explore:ingestbizevent
+      input:
+        from: JSON
+        json: |-
+          {
+            "problemId":"{{event()["event.id"]}}"
+          }
+        eventType: readyForAnalysis
+        eventCategory: awsDevOpsAgent
+        eventProvider: dynatrace
+      position:
+        x: 0
+        y: 1
+      predecessors: []
+  description: version=v9,cid=df736d2a321582d407d0835bed45828b15c21893
+  trigger:
+    eventTrigger:
+      filterQuery: event.kind == "DAVIS_PROBLEM" AND event.status == "ACTIVE" AND
+        (event.status_transition == "CREATED" OR event.status_transition ==
+        "UPDATED" OR event.status_transition == "REOPENED") AND (event.category
+        == "AVAILABILITY" OR event.category == "ERROR" OR event.category ==
+        "SLOWDOWN")
+      isActive: true
+      uniqueExpression: '{{ event()["event.id"] }}-{{ "open" if
+        event()["event.status_transition"] in ("CREATED", "UPDATED", "REOPENED",
+        "REFRESHED") else "resolved" }}-{{
+        event()["dt.davis.last_reopen_timestamp"] }}'
+      triggerConfiguration:
+        type: davis-problem
+        value:
+          categories:
+            error: true
+            slowdown: true
+            availability: true
+          entityTags: {}
+          customFilter: ""
+          onProblemClose: false
+  schemaVersion: 3
+  result: null
+  input: {}
+  hourlyExecutionLimit: 1000
+  guide: The workflow triggers on the arrival of a problem of type `Error`,
+    `Slowdown`, or `Availability` and in active status. It queues the problem
+    for further analysis.
+  type: STANDARD

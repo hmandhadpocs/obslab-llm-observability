@@ -1,0 +1,78 @@
+metadata:
+  version: "1"
+  dependencies:
+    apps:
+      - id: dynatrace.automations
+        version: ^1.2450.0
+  inputs: []
+workflow:
+  title: 02_Dispatch pending analysis
+  tasks:
+    run_analysis:
+      name: run_analysis
+      description: Trigger triaging and analysis workflow
+      action: dynatrace.automations:run-workflow
+      input:
+        workflowId: a35242dd-43aa-4612-8463-8c0ca3c4cd03
+        workflowInput: |-
+          {
+            "problemId": "{{ _.item.problemId }}"
+          }
+      position:
+        x: 0
+        y: 2
+      predecessors:
+        - pending_analysis
+      conditions:
+        custom: ""
+        states:
+          pending_analysis: OK
+      concurrency: 1
+      withItems: item in {{result("pending_analysis").records}}
+    pending_analysis:
+      name: pending_analysis
+      description: Collect all yet unprocessed Dynatrace Problems
+      action: dynatrace.automations:execute-dql-query
+      input:
+        query: >
+          fetch bizevents, from: now()-30m
+
+          | filter event.category == "awsDevOpsAgent"
+
+          | filter event.type == "readyForAnalysis"
+
+          | filter not problemId in [
+            fetch bizevents, from: now()-60m
+            | filter event.category == "awsDevOpsAgent"
+            | filter event.type == "processed"
+            | summarize collectDistinct(problemId)]
+          | lookup [fetch dt.davis.problems ], sourceField: problemId,
+          lookupField: event.id, fields: dt.analysis.ready
+
+          | filter dt.analysis.ready == true
+      position:
+        x: 0
+        y: 1
+      predecessors: []
+  description: version=v9,cid=df736d2a321582d407d0835bed45828b15c21893
+  trigger:
+    schedule:
+      rule: null
+      trigger:
+        type: interval
+        intervalMinutes: 1
+      timezone: Europe/Vienna
+      isActive: true
+      isFaulty: false
+      filterParameters:
+        earliestStart: 2025-11-09
+        earliestStartTime: 12:49
+      inputs: {}
+  schemaVersion: 3
+  result: null
+  input: {}
+  hourlyExecutionLimit: 1000
+  guide: The workflow runs every 1 minute. The trigger interval can be adapted to
+    your needs. It picks up the queued problems and forwards these for
+    processing to `03_Check eligibility and invoke AWS DevOps Agent`
+  type: STANDARD
