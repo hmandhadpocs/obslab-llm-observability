@@ -88,6 +88,9 @@ venv/
 env/
 ENV/
 
+# Build artifacts
+app.zip
+
 # parcel-bundler cache (https://parceljs.org/)
 .cache
 .parcel-cache
