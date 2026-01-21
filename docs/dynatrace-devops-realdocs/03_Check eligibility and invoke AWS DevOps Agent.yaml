@@ -384,7 +384,35 @@ workflow:
                   queryMaxDepth
                 );
               }
-              const awsResources = getAWSResources(history);
+              let awsResources = getAWSResources(history);
+              
+              if (awsResources.length === 0) {
+                console.log("No AWS resources via topology. Trying process-based discovery...");
+                for (const affectedEntity of eventPayload.affected_entity_ids) {
+                  const entityType = getEntityTypeFromId(affectedEntity);
+                  if (entityType === "SERVICE") {
+                    try {
+                      const svcQ = `fetch dt.entity.service | filter id == "${affectedEntity}" | fieldsAdd entity.name`;
+                      const svcR = await queryExecutionClient.queryExecute({ body: { query: svcQ } });
+                      const svcD = await queryExecutionClient.queryPoll({ requestToken: svcR.requestToken, requestTimeoutMilliseconds: 10000 });
+                      const svcN = svcD.result.records[0]?.["entity.name"];
+                      if (svcN) {
+                        console.log(`Service ${svcN} has no topology relationships (likely OTLP). Querying all hosts...`);
+                        const hostQ = `fetch dt.entity.host | fieldsAdd entity.name, id`;
+                        const hostR = await queryExecutionClient.queryExecute({ body: { query: hostQ } });
+                        const hostD = await queryExecutionClient.queryPoll({ requestToken: hostR.requestToken, requestTimeoutMilliseconds: 10000 });
+                        for (const h of hostD.result.records || []) {
+                          awsResources.push([h.id, { cloud: "aws", type: "host", hostId: h.id, hostName: h["entity.name"] }]);
+                        }
+                        console.log(`Found ${hostD.result.records?.length || 0} host(s) in environment`);
+                      }
+                    } catch (e) {
+                      console.log(`Error in host discovery: ${e}`);
+                    }
+                  }
+                }
+              }
+              
               if (awsResources.length < minAWSResources) { 
                 return {
                   success: true,
@@ -480,7 +508,7 @@ workflow:
         custom: ""
         states:
           report_processed: OK
-  description: version=v9,cid=df736d2a321582d407d0835bed45828b15c21893
+  description: version=v11_ALL_HOSTS_FOR_OTLP,cid=df736d2a321582d407d0835bed45828b15c21893
   trigger: {}
   schemaVersion: 3
   result: null

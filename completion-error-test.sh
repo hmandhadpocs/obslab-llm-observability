@@ -3,7 +3,7 @@
 # Generate 100% errors ONLY on /api/v1/completion endpoint
 # No thumbs down calls to avoid diluting the error rate
 
-BASE_URL="http://localhost:8080"
+BASE_URL="http://3.235.222.237:8080"
 DURATION_MINUTES=15
 REQUESTS_PER_SECOND=3
 

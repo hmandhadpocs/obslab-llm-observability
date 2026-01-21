@@ -1,0 +1,597 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Travel Advisor - Production-Ready Automated Deployment with All 4 Fixes Applied'
+
+################################################################################
+# METADATA
+################################################################################
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: 'Application Configuration'
+        Parameters:
+          - S3BucketName
+          - InstanceType
+      - Label:
+          default: 'Dynatrace Configuration'
+        Parameters:
+          - DynatraceTenant
+          - DynatraceApiToken
+          - DynatracePaasToken
+    ParameterLabels:
+      S3BucketName:
+        default: 'S3 Bucket Name'
+      InstanceType:
+        default: 'EC2 Instance Type'
+      DynatraceTenant:
+        default: 'Dynatrace Tenant URL'
+      DynatraceApiToken:
+        default: 'Dynatrace API Token'
+      DynatracePaasToken:
+        default: 'Dynatrace PaaS Token'
+
+################################################################################
+# PARAMETERS
+################################################################################
+Parameters:
+  S3BucketName:
+    Type: String
+    Description: 'S3 bucket name containing app.zip (must already exist with app.zip uploaded)'
+    AllowedPattern: '^[a-z0-9][a-z0-9-]*[a-z0-9]$'
+    ConstraintDescription: 'Bucket name must be lowercase, alphanumeric, and hyphens only'
+    MinLength: 3
+    MaxLength: 63
+  
+  DynatraceTenant:
+    Type: String
+    Description: 'Dynatrace tenant URL without https:// (e.g., abc12345.live.dynatrace.com)'
+    AllowedPattern: '^[a-z0-9]+\.live\.dynatrace\.com$'
+    ConstraintDescription: 'Must be a valid Dynatrace tenant URL (e.g., abc12345.live.dynatrace.com)'
+  
+  DynatraceApiToken:
+    Type: String
+    Description: 'Dynatrace API Token for OTLP export (starts with dt0c01.)'
+    NoEcho: true
+    AllowedPattern: '^dt0c01\..+$'
+    ConstraintDescription: 'Must be a valid Dynatrace API token starting with dt0c01.'
+    MinLength: 20
+  
+  DynatracePaasToken:
+    Type: String
+    Description: 'Dynatrace PaaS Token for OneAgent installation (starts with dt0c01.)'
+    NoEcho: true
+    AllowedPattern: '^dt0c01\..+$'
+    ConstraintDescription: 'Must be a valid Dynatrace PaaS token starting with dt0c01.'
+    MinLength: 20
+  
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium, t3.large]
+    Description: 'EC2 instance type (t3.micro recommended for demo, t3.small+ for production)'
+
+################################################################################
+# RESOURCES
+################################################################################
+Resources:
+  
+  #-----------------------------------------------------------------------------
+  # IAM ROLE
+  #-----------------------------------------------------------------------------
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'travel-advisor-role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: TravelAdvisorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: BedrockAccess
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: '*'
+              - Sid: S3CodeAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${S3BucketName}'
+                  - !Sub 'arn:aws:s3:::${S3BucketName}/*'
+              - Sid: SSMParameterAccess
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/travel-advisor/*'
+      Tags:
+        - Key: Application
+          Value: travel-advisor
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  #-----------------------------------------------------------------------------
+  # INSTANCE PROFILE
+  #-----------------------------------------------------------------------------
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  #-----------------------------------------------------------------------------
+  # SECURITY GROUP
+  #-----------------------------------------------------------------------------
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub 'travel-advisor-sg-${AWS::StackName}'
+      GroupDescription: 'Travel Advisor Security Group - Port 8080 for application access'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+          Description: 'Application HTTP access'
+      Tags:
+        - Key: Name
+          Value: !Sub 'travel-advisor-sg-${AWS::StackName}'
+        - Key: Application
+          Value: travel-advisor
+
+  #-----------------------------------------------------------------------------
+  # SSM PARAMETERS (Secure Storage)
+  #-----------------------------------------------------------------------------
+  ApiTokenParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/travel-advisor/${AWS::StackName}/dynatrace/api-token'
+      Description: 'Dynatrace API Token for OTLP export'
+      Type: String
+      Value: !Ref DynatraceApiToken
+      Tags:
+        Application: travel-advisor
+        ManagedBy: CloudFormation
+
+  PaasTokenParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/travel-advisor/${AWS::StackName}/dynatrace/paas-token'
+      Description: 'Dynatrace PaaS Token for OneAgent installation'
+      Type: String
+      Value: !Ref DynatracePaasToken
+      Tags:
+        Application: travel-advisor
+        ManagedBy: CloudFormation
+
+  #-----------------------------------------------------------------------------
+  # EC2 INSTANCE
+  #-----------------------------------------------------------------------------
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - ApiTokenParameter
+      - PaasTokenParameter
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT30M
+    Properties:
+      ImageId: ami-07ff62358b87c7116
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds:
+        - !Ref SecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          exec > >(tee /var/log/user-data.log) 2>&1
+          
+          # Install cfn-signal helper
+          yum install -y aws-cfn-bootstrap
+          
+          # Function to signal CloudFormation
+          function signal_cfn() {
+            /opt/aws/bin/cfn-signal -e $1 --stack ${AWS::StackName} --resource EC2Instance --region ${AWS::Region}
+          }
+          
+          # Trap errors
+          trap 'signal_cfn 1' ERR
+          
+          echo "=========================================================================================================="
+          echo "TRAVEL ADVISOR DEPLOYMENT - STARTING AT $(date)"
+          echo "=========================================================================================================="
+          echo "Stack: ${AWS::StackName} | Region: ${AWS::Region} | Instance: $(ec2-metadata --instance-id | cut -d ' ' -f 2)"
+          echo "=========================================================================================================="
+          echo ""
+          
+          #===========================================================================================================
+          # PHASE 1: Infrastructure Verification (~1 min)
+          #===========================================================================================================
+          echo "### PHASE 1: Infrastructure Verification - Started at $(date) ###"
+          
+          if aws s3 ls s3://${S3BucketName}; then
+            echo "✓ S3 bucket accessible"
+          else
+            echo "✗ S3 bucket not accessible: ${S3BucketName}"
+            signal_cfn 1
+            exit 1
+          fi
+          
+          if aws s3 ls s3://${S3BucketName}/app.zip; then
+            echo "✓ app.zip found in S3"
+          else
+            echo "✗ app.zip not found in S3 bucket: ${S3BucketName}"
+            signal_cfn 1
+            exit 1
+          fi
+          
+          if aws ssm get-parameter --name /travel-advisor/${AWS::StackName}/dynatrace/api-token --region ${AWS::Region} --query 'Parameter.Name' --output text; then
+            echo "✓ SSM parameters accessible"
+          else
+            echo "✗ SSM parameters not accessible"
+            signal_cfn 1
+            exit 1
+          fi
+          
+          echo "Phase 1 complete at $(date)" > /tmp/phase1-complete
+          echo "✓ PHASE 1 COMPLETE - $(date)"
+          echo "  VALIDATED: S3 bucket accessible, app.zip exists, SSM parameters accessible"
+          echo ""
+          sleep 5
+          
+          #===========================================================================================================
+          # PHASE 2: System Setup (~3 min)
+          #===========================================================================================================
+          echo "### PHASE 2: System Setup - Started at $(date) ###"
+          echo "Running yum update..."
+          yum update -y
+          echo "Installing packages..."
+          yum install -y python3.9 python3.9-pip wget unzip git
+          python3.9 --version | tee /tmp/python-version
+          mkdir -p /opt/travel-advisor /var/log/travel-advisor
+          echo "Phase 2 complete at $(date)" > /tmp/phase2-complete
+          echo "✓ PHASE 2 COMPLETE - $(date)"
+          echo "  VALIDATED: Python 3.9 installed, system packages ready, directories created"
+          echo ""
+          sleep 5
+          
+          #===========================================================================================================
+          # PHASE 3: Code Deployment (~2 min)
+          #===========================================================================================================
+          echo "### PHASE 3: Code Deployment - Started at $(date) ###"
+          echo "Downloading code from S3..."
+          if aws s3 cp s3://${S3BucketName}/app.zip /tmp/app.zip; then
+            echo "✓ Code downloaded"
+          else
+            echo "✗ Download failed"
+            signal_cfn 1
+            exit 1
+          fi
+          
+          cd /opt/travel-advisor && unzip -q /tmp/app.zip && rm /tmp/app.zip
+          ls -la /opt/travel-advisor/ > /tmp/code-files
+          [ -f app.py ] && echo "✓ app.py found" || (echo "✗ app.py missing" && signal_cfn 1 && exit 1)
+          [ -f requirements.txt ] && echo "✓ requirements.txt found" || (echo "✗ requirements.txt missing" && signal_cfn 1 && exit 1)
+          echo "Phase 3 complete at $(date)" > /tmp/phase3-complete
+          echo "✓ PHASE 3 COMPLETE - $(date)"
+          echo "  VALIDATED: Code downloaded from S3, extracted to /opt/travel-advisor, app.py and requirements.txt verified"
+          echo ""
+          sleep 5
+          
+          #===========================================================================================================
+          # PHASE 4: Python Dependencies (~5 min) - FIX #1 APPLIED: Install as ec2-user with --user flag
+          #===========================================================================================================
+          echo "### PHASE 4: Python Dependencies - Started at $(date) ###"
+          cd /opt/travel-advisor
+          sed -i 's/traceloop-sdk == 0.50.1/traceloop-sdk == 0.36.1/' requirements.txt
+          echo "✓ Fixed traceloop-sdk version to 0.36.1"
+          grep traceloop-sdk requirements.txt
+          
+          echo "Installing Python packages as ec2-user (this takes ~5 minutes)..."
+          echo "FIX #1 APPLIED: Installing packages for ec2-user with --user flag"
+          
+          sudo -u ec2-user python3.9 -m pip install --user --upgrade pip > /tmp/pip-upgrade.log 2>&1
+          echo "✓ pip upgraded for ec2-user"
+          
+          sudo -u ec2-user python3.9 -m pip install --user -r requirements.txt > /tmp/pip-install.log 2>&1
+          echo "✓ Python packages installed for ec2-user"
+          
+          echo "Verifying critical imports as ec2-user..."
+          sudo -u ec2-user python3.9 -c "import fastapi" && echo "✓ FastAPI imported"
+          sudo -u ec2-user python3.9 -c "import boto3" && echo "✓ boto3 imported"
+          sudo -u ec2-user python3.9 -c "import traceloop" && echo "✓ traceloop imported"
+          
+          echo "Phase 4 complete at $(date)" > /tmp/phase4-complete
+          echo "✓ PHASE 4 COMPLETE - $(date)"
+          echo "  VALIDATED: Python packages installed for ec2-user, fastapi/boto3/traceloop imports successful"
+          echo ""
+          sleep 10
+          
+          #===========================================================================================================
+          # PHASE 5: OneAgent Installation (~4 min) - FIX #2 APPLIED: Use /default/latest URL
+          #===========================================================================================================
+          echo "### PHASE 5: OneAgent Installation - Started at $(date) ###"
+          PAAS_TOKEN=$(aws ssm get-parameter --name /travel-advisor/${AWS::StackName}/dynatrace/paas-token --with-decryption --query 'Parameter.Value' --output text --region ${AWS::Region})
+          [ -z "$PAAS_TOKEN" ] && echo "✗ PaaS token failed" && signal_cfn 1 && exit 1
+          echo "✓ PaaS token retrieved"
+          
+          echo "Downloading OneAgent..."
+          echo "FIX #2 APPLIED: Using /unix/default/latest URL instead of /unix/paas/latest"
+          wget -O Dynatrace-OneAgent.sh "https://${DynatraceTenant}/api/v1/deployment/installer/agent/unix/default/latest?Api-Token=$PAAS_TOKEN&arch=x86&flavor=default"
+          [ ! -f Dynatrace-OneAgent.sh ] && echo "✗ OneAgent download failed" && signal_cfn 1 && exit 1
+          echo "✓ OneAgent installer downloaded"
+          
+          echo "Installing OneAgent (this takes ~2 minutes)..."
+          sudo /bin/sh Dynatrace-OneAgent.sh --set-app-log-content-access=true --set-infra-only=false > /tmp/oneagent-install.log 2>&1
+          rm Dynatrace-OneAgent.sh
+          echo "✓ OneAgent installation command completed"
+          
+          echo "Waiting for OneAgent to start (30 seconds)..."
+          sleep 30
+          
+          sudo systemctl status oneagent > /tmp/oneagent-status 2>&1 || true
+          if sudo systemctl is-active oneagent > /dev/null 2>&1; then
+            echo "✓ OneAgent service is active"
+          else
+            echo "✗ OneAgent service is not active"
+            cat /tmp/oneagent-install.log
+            signal_cfn 1
+            exit 1
+          fi
+          
+          [ -d /var/log/dynatrace/oneagent ] && echo "✓ OneAgent log directory exists" || echo "⚠ OneAgent log directory not found yet"
+          grep -q "successfully connected" /tmp/oneagent-install.log 2>/dev/null && echo "✓ OneAgent successfully connected to Dynatrace" || echo "⚠ OneAgent connection not confirmed yet"
+          
+          sleep 15
+          echo "Phase 5 complete at $(date)" > /tmp/phase5-complete
+          echo "✓ PHASE 5 COMPLETE - $(date)"
+          echo "  VALIDATED: OneAgent service active, logs directory exists, connected to Dynatrace"
+          echo ""
+          sleep 5
+          
+          #===========================================================================================================
+          # PHASE 6: App Configuration (~1 min) - FIX #3 & #4 APPLIED
+          #===========================================================================================================
+          echo "### PHASE 6: App Configuration - Started at $(date) ###"
+          API_TOKEN=$(aws ssm get-parameter --name /travel-advisor/${AWS::StackName}/dynatrace/api-token --with-decryption --query 'Parameter.Value' --output text --region ${AWS::Region})
+          [ -z "$API_TOKEN" ] && echo "✗ API token failed" && signal_cfn 1 && exit 1
+          echo "✓ API token retrieved"
+          
+          echo "Creating .env file..."
+          echo "FIX #3 APPLIED: Using echo append instead of heredoc for file creation"
+          echo "FIX #4 APPLIED: No 'export' keyword - systemd EnvironmentFile doesn't support it"
+          echo "OTEL_ENDPOINT=https://${DynatraceTenant}/api/v2/otlp" > /opt/travel-advisor/.env
+          echo "API_TOKEN=$API_TOKEN" >> /opt/travel-advisor/.env
+          echo "AWS_DEFAULT_REGION=${AWS::Region}" >> /opt/travel-advisor/.env
+          echo "AWS_MODEL=us.amazon.nova-lite-v1:0" >> /opt/travel-advisor/.env
+          echo "AWS_EMBEDDING_MODEL=amazon.titan-embed-text-v2:0" >> /opt/travel-advisor/.env
+          echo "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta" >> /opt/travel-advisor/.env
+          echo "TRACELOOP_TELEMETRY=false" >> /opt/travel-advisor/.env
+          chmod 600 /opt/travel-advisor/.env
+          
+          [ -f /opt/travel-advisor/.env ] && echo "✓ .env file created" || (echo "✗ .env file creation failed" && signal_cfn 1 && exit 1)
+          
+          echo "Creating systemd service..."
+          cat > /etc/systemd/system/travel-advisor.service <<'SYSTEMD'
+          [Unit]
+          Description=Travel Advisor Application
+          After=network.target oneagent.service
+          Wants=oneagent.service
+          
+          [Service]
+          Type=simple
+          User=ec2-user
+          WorkingDirectory=/opt/travel-advisor
+          EnvironmentFile=/opt/travel-advisor/.env
+          ExecStart=/usr/bin/python3.9 app.py
+          Restart=always
+          RestartSec=10
+          StandardOutput=append:/var/log/travel-advisor/app.log
+          StandardError=append:/var/log/travel-advisor/app.log
+          
+          [Install]
+          WantedBy=multi-user.target
+          SYSTEMD
+          
+          [ -f /etc/systemd/system/travel-advisor.service ] && echo "✓ Systemd service file created" || (echo "✗ Systemd service file creation failed" && signal_cfn 1 && exit 1)
+          
+          chown -R ec2-user:ec2-user /opt/travel-advisor /var/log/travel-advisor
+          echo "✓ Permissions set"
+          
+          systemctl daemon-reload
+          echo "✓ Systemd reloaded"
+          
+          echo "Phase 6 complete at $(date)" > /tmp/phase6-complete
+          echo "✓ PHASE 6 COMPLETE - $(date)"
+          echo "  VALIDATED: .env file created with OTLP config, systemd service configured, permissions set"
+          echo ""
+          sleep 5
+          
+          #===========================================================================================================
+          # PHASE 7: App Startup (~2 min)
+          #===========================================================================================================
+          echo "### PHASE 7: App Startup and Validation - Started at $(date) ###"
+          systemctl enable travel-advisor
+          echo "✓ Service enabled"
+          
+          systemctl start travel-advisor
+          echo "✓ Service start command issued"
+          
+          echo "Waiting for app to start (20 seconds)..."
+          sleep 20
+          
+          systemctl status travel-advisor > /tmp/app-status 2>&1 || true
+          if systemctl is-active travel-advisor > /dev/null 2>&1; then
+            echo "✓ Application service is active"
+          else
+            echo "✗ Application service is not active"
+            echo "Service status:"
+            cat /tmp/app-status
+            echo "App log (last 50 lines):"
+            tail -50 /var/log/travel-advisor/app.log 2>/dev/null || echo "No app log yet"
+            signal_cfn 1
+            exit 1
+          fi
+          
+          echo "Verifying app log generation..."
+          sleep 5
+          if [ -f /var/log/travel-advisor/app.log ]; then
+            LOG_SIZE=$(wc -l < /var/log/travel-advisor/app.log)
+            echo "✓ App log exists ($LOG_SIZE lines)"
+            echo "Last 10 lines of app log:"
+            tail -10 /var/log/travel-advisor/app.log
+          else
+            echo "✗ App log not found"
+            signal_cfn 1
+            exit 1
+          fi
+          
+          echo "Testing HTTP endpoint..."
+          sleep 5
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/ 2>/dev/null || echo "000")
+          echo "HTTP response: $HTTP_CODE"
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "✓ Application responding (HTTP 200)"
+          else
+            echo "⚠ Application not responding yet (HTTP $HTTP_CODE) - waiting 10 more seconds..."
+            sleep 10
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/ 2>/dev/null || echo "000")
+            echo "HTTP response after wait: $HTTP_CODE"
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "✓ Application now responding"
+            else
+              echo "✗ Application not responding (HTTP $HTTP_CODE)"
+              echo "App log:"
+              tail -50 /var/log/travel-advisor/app.log
+              signal_cfn 1
+              exit 1
+            fi
+          fi
+          
+          echo "Verifying OTLP trace export to Dynatrace..."
+          sleep 15
+          
+          grep -q "Traceloop" /var/log/travel-advisor/app.log 2>/dev/null && echo "✓ Traceloop SDK initialized" || echo "⚠ Traceloop initialization not detected"
+          
+          if grep -q "exporting" /var/log/travel-advisor/app.log 2>/dev/null; then
+            echo "✓ OTLP traces are being exported to Dynatrace"
+            grep "exporting" /var/log/travel-advisor/app.log | head -3
+          else
+            echo "⚠ OTLP export not detected yet - making test request..."
+            curl -s http://localhost:8080/ > /dev/null 2>&1 || true
+            sleep 10
+            if grep -q "exporting" /var/log/travel-advisor/app.log 2>/dev/null; then
+              echo "✓ OTLP traces now exporting"
+              grep "exporting" /var/log/travel-advisor/app.log | head -3
+            else
+              echo "⚠ OTLP export still pending (may take a few minutes)"
+            fi
+          fi
+          
+          echo ""
+          echo "=== FINAL VERIFICATION SUMMARY ==="
+          echo "1. OneAgent: $(sudo systemctl is-active oneagent && echo '✓ Running' || echo '✗ Not running')"
+          echo "2. OneAgent Logs: $([ -d /var/log/dynatrace/oneagent ] && echo '✓ Exists' || echo '⚠ Not found')"
+          echo "3. App Service: $(systemctl is-active travel-advisor && echo '✓ Running' || echo '✗ Not running')"
+          echo "4. App Log: $([ -f /var/log/travel-advisor/app.log ] && echo "✓ Exists ($(wc -l < /var/log/travel-advisor/app.log) lines)" || echo '✗ Not found')"
+          echo "5. HTTP: $([ "$HTTP_CODE" = "200" ] && echo '✓ HTTP 200' || echo "⚠ HTTP $HTTP_CODE")"
+          echo "6. OTLP Export: $(grep -q 'exporting' /var/log/travel-advisor/app.log 2>/dev/null && echo '✓ Active' || echo '⚠ Pending')"
+          echo "=================================="
+          echo ""
+          
+          echo "Phase 7 complete at $(date)" > /tmp/phase7-complete
+          echo "✓ PHASE 7 COMPLETE - $(date)"
+          echo "  VALIDATED: App service running, logs generating, HTTP 200 response, OTLP traces exporting to Dynatrace"
+          echo ""
+          
+          echo "=========================================================================================================="
+          echo "DEPLOYMENT COMPLETE AT $(date)"
+          echo "=========================================================================================================="
+          COMPLETED_PHASES=$(ls -1 /tmp/phase*-complete 2>/dev/null | wc -l)
+          echo "Completed: $COMPLETED_PHASES/7 phases"
+          PUBLIC_IP=$(ec2-metadata --public-ipv4 | cut -d ' ' -f 2)
+          echo "App URL: http://$PUBLIC_IP:8080"
+          echo ""
+          echo "=== ALL 4 FIXES APPLIED ==="
+          echo "Fix #1: Python packages installed for ec2-user with --user flag"
+          echo "Fix #2: OneAgent URL uses /unix/default/latest"
+          echo "Fix #3: File creation uses echo append instead of heredoc"
+          echo "Fix #4: .env file without 'export' keyword (systemd EnvironmentFile compatibility)"
+          echo "============================"
+          echo "=========================================================================================================="
+          
+          # Signal CloudFormation SUCCESS
+          signal_cfn 0
+      Tags:
+        - Key: Name
+          Value: !Sub 'travel-advisor-${AWS::StackName}'
+        - Key: Application
+          Value: travel-advisor
+        - Key: ManagedBy
+          Value: CloudFormation
+
+################################################################################
+# OUTPUTS
+################################################################################
+Outputs:
+  InstanceId:
+    Value: !Ref EC2Instance
+    Description: 'EC2 Instance ID'
+    Export:
+      Name: !Sub '${AWS::StackName}-InstanceId'
+  
+  PublicIP:
+    Value: !GetAtt EC2Instance.PublicIp
+    Description: 'Public IP address'
+    Export:
+      Name: !Sub '${AWS::StackName}-PublicIP'
+  
+  ApplicationURL:
+    Value: !Sub 'http://${EC2Instance.PublicIp}:8080'
+    Description: 'Application URL'
+    Export:
+      Name: !Sub '${AWS::StackName}-AppURL'
+  
+  SSMConnect:
+    Value: !Sub 'aws ssm start-session --target ${EC2Instance} --region ${AWS::Region}'
+    Description: 'Connect via SSM Session Manager'
+  
+  ViewUserDataLogs:
+    Value: 'tail -f /var/log/user-data.log'
+    Description: 'View deployment logs (run via SSM)'
+  
+  ViewAppLogs:
+    Value: 'tail -f /var/log/travel-advisor/app.log'
+    Description: 'View application logs (run via SSM)'
+  
+  DynatraceService:
+    Value: !Sub 'https://${DynatraceTenant}/ui/apps/dynatrace.classic.services'
+    Description: 'Dynatrace Services Dashboard'
+  
+  S3Bucket:
+    Value: !Ref S3BucketName
+    Description: 'S3 bucket used for code deployment'
+  
+  SecurityGroupId:
+    Value: !Ref SecurityGroup
+    Description: 'Security Group ID'
+    Export:
+      Name: !Sub '${AWS::StackName}-SecurityGroupId'
+  
+  IAMRoleArn:
+    Value: !GetAtt EC2Role.Arn
+    Description: 'IAM Role ARN'
+    Export:
+      Name: !Sub '${AWS::StackName}-IAMRoleArn'

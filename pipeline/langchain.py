@@ -20,7 +20,11 @@ class LangChain(Pipeline):
         docs_list = []
         for item in os.listdir(path="destinations"):
             if item.endswith(".html"):
-                item_docs_list = BSHTMLLoader(file_path=f"destinations/{item}").load()
+                item_docs_list = BSHTMLLoader(
+                    file_path=f"destinations/{item}",
+                    open_encoding="utf-8",
+                    bs_kwargs={"features": "lxml"}
+                ).load()
                 for item in item_docs_list:
                     docs_list.append(item)
 
